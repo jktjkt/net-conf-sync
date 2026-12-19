@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""UCI config-as-code for Teltonika TSWOS switches (SWM282 & co.) over SSH.
+
+Runs inside a git work tree (the config repo). Each switch has a top-level directory named like the switch:
+  <toplevel>/<switch>/<package>.uci   `uci -N export <package>` (unnamed sections stay unnamed)
+  <toplevel>/<switch>/authorized_keys /etc/dropbear/authorized_keys
+  <toplevel>/<switch>/version         /etc/version (firmware), read-only
+The directory must exist, swm-uci never creates it.
+<toplevel>/.swm-uci-ignore lists packages (one per line, # comments) that swm-uci skips everywhere.
+
+  swm-uci [-C DIR] snapshot SWITCH...          commit the live config to refs/swm/live/<switch>
+  swm-uci [-C DIR] pull     SWITCH... [--force] snapshot, then git restore --source=swm/live/<switch> -- <switch>/
+  swm-uci [-C DIR] diff     SWITCH...          git diff from the live switches to the working tree (no snapshot)
+  swm-uci [-C DIR] fmt      SWITCH...          rewrite <switch>/*.uci the way `uci -N export` prints them
+  swm-uci [-C DIR] apply    SWITCH...          import changed packages, then reload_config
+
+snapshot builds a tree holding only <switch>/ and commits it on top of the previous snapshot,
+only if the live config changed. Working tree, index and other refs stay untouched.
+pull refuses to run when <switch>/ has uncommitted or untracked changes, unless --force is given.
+apply replaces each changed package as a whole (`uci import` without -m), so applying twice is a no-op.
+apply refuses to run when the switch's firmware differs from <switch>/version,
+when a file it would push is ignored by git, or when a .uci file is not formatted like `swm-uci fmt` does.
+Packages present only on the switch are reported, never deleted.
+authorized_keys is replaced atomically with mode 600.
+SSH: `ssh SWITCH`; the user (root) and other options go into ~/.ssh/config (see README).
+"""
+import argparse, os, re, shutil, subprocess, sys, tempfile
+
+AK = 'authorized_keys'
+AK_PATH = '/etc/dropbear/authorized_keys'
+AK_WRITE = ('umask 077 && cat > %s.swm-uci && chmod 600 %s.swm-uci && mv %s.swm-uci %s'
+            % (AK_PATH, AK_PATH, AK_PATH, AK_PATH))
+VERSION = 'version'
+VERSION_PATH = '/etc/version'
+IGNORE = '.swm-uci-ignore'
+REF = 'refs/swm/live/'
+PKG_NAME = re.compile(r'^[A-Za-z0-9_-]+$')
+
+
+# All I/O is binary, so \r and \r\n survive; text is decoded in one place, and bytes that are not UTF-8
+# round-trip through surrogateescape.
+def dec(b):
+    return b.decode('utf-8', 'surrogateescape')
+
+
+def enc(s):
+    return s.encode('utf-8', 'surrogateescape')
+
+
+def read(path):
+    with open(path, 'rb') as f:
+        return dec(f.read())
+
+
+def write(path, text):
+    with open(path, 'wb') as f:
+        f.write(enc(text))
+
+
+def ssh(switch, command, stdin=None):
+    # Without input, ssh must not read our stdin (it would eat e.g. the rest of a `while read` loop).
+    io = {'input': enc(stdin)} if stdin is not None else {'stdin': subprocess.DEVNULL}
+    r = subprocess.run(['ssh', switch, command], capture_output=True, **io)
+    if r.returncode != 0:
+        sys.exit('swm-uci: %s: `%s` failed (%d): %s'
+                 % (switch, command, r.returncode, r.stderr.decode(errors='replace').strip()))
+    return dec(r.stdout)
+
+
+def git(top, *args, stdin=None, env=None, check=True):
+    r = subprocess.run(['git', *args], cwd=top, input=None if stdin is None else enc(stdin), capture_output=True,
+                       env=dict(os.environ, **(env or {})))
+    if check and r.returncode != 0:
+        sys.exit('swm-uci: git %s failed: %s' % (' '.join(args), r.stderr.decode(errors='replace').strip()))
+    return dec(r.stdout).strip() if r.returncode == 0 else None
+
+
+def toplevel(d):
+    r = subprocess.run(['git', 'rev-parse', '--is-inside-work-tree', '--show-toplevel'], cwd=d, capture_output=True)
+    lines = dec(r.stdout).split('\n')
+    if r.returncode != 0 or lines[0] != 'true':
+        sys.exit('swm-uci: %s is not inside a git work tree' % os.path.abspath(d))
+    return lines[1]
+
+
+def switch_dir(top, switch):
+    # Used as an SSH host, a top-level directory and part of a git ref.
+    if not re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]*$', switch) or switch.endswith(('.', '.lock')) or '..' in switch:
+        sys.exit('swm-uci: %r is not a usable switch name (letters, digits, ".", "_", "-"; no leading "-" or ".")'
+                 % switch)
+    if git(top, 'check-ref-format', REF + switch, check=False) is None:
+        sys.exit('swm-uci: %r cannot be used in a git ref name' % switch)
+    d = os.path.join(top, switch)
+    if not os.path.isdir(d):
+        sys.exit('swm-uci: %s has no top-level directory %s/' % (top, switch))
+    return d
+
+
+def ignored(top):
+    f = os.path.join(top, IGNORE)
+    if not os.path.exists(f):
+        return set()
+    out = set()
+    for n, line in enumerate(read(f).split('\n'), 1):
+        pkg = line.split('#', 1)[0].strip()
+        if not pkg:
+            continue
+        if not PKG_NAME.match(pkg):
+            sys.exit('swm-uci: %s:%d: %r is not a package name' % (IGNORE, n, pkg))
+        out.add(pkg)
+    return out
+
+
+def norm(text):
+    """`uci export` text with exactly one trailing newline."""
+    return text.rstrip('\n') + '\n'
+
+
+# One package at a time, each name and export followed by a NUL byte, which cannot occur in UCI:
+# a single `uci export` cannot be split reliably, a quoted value may contain a line `package X`.
+EXPORT = ('cd /etc/config && for p in *; do case "$p" in *[!A-Za-z0-9_-]*) continue;; esac; '
+          'printf \'%s\\000\' "$p"; uci -N export "$p" || exit 1; printf \'\\000\'; done')
+
+
+def remote(top, switch):
+    skip = ignored(top)
+    parts = ssh(switch, EXPORT).split('\0')
+    if len(parts) % 2 != 1 or parts[-1]:
+        sys.exit('swm-uci: %s: unexpected output of the export' % switch)
+    return {parts[i]: norm(parts[i + 1]) for i in range(0, len(parts) - 1, 2) if parts[i] not in skip}
+
+
+def remote_ak(switch):
+    return ssh(switch, 'cat %s 2>/dev/null; true' % AK_PATH)
+
+
+def remote_version(switch):
+    return ssh(switch, 'cat %s' % VERSION_PATH)
+
+
+def local(top, d):
+    skip = ignored(top)
+    out = {}
+    for f in sorted(os.listdir(d)):
+        if not f.endswith('.uci') or f[:-4] in skip:
+            continue
+        text = read(os.path.join(d, f))
+        first = next((l for l in text.splitlines() if l.strip()), '')
+        m = re.match(r'''^package\s+'?([^'\s]+)'?\s*$''', first)
+        if not m or m.group(1) != f[:-4]:
+            sys.exit("swm-uci: %s: first line must be `package %s`, found %r" % (os.path.join(d, f), f[:-4], first))
+        out[f[:-4]] = text
+    return out
+
+
+def local_ak(d):
+    f = os.path.join(d, AK)
+    return read(f) if os.path.exists(f) else None
+
+
+# Formatter: what `uci import PKG` + `uci -N export PKG` print. A port of libuci's file.c parser (strict mode)
+# and the uci_set/uci_add_list semantics from list.c, working on a NUL-terminated buffer like the C code.
+SPACE = ' \t\n\v\f\r'
+
+
+class UciError(ValueError):
+    pass
+
+
+def _valid(s, name, package):
+    for c in s:
+        if c.isascii() and (c.isalnum() or c == '_') or (c == '-' and package):
+            continue
+        if name or not 33 <= ord(c) <= 126:
+            return False
+    return bool(s)
+
+
+def uci_format(pkg, text):
+    # uci import writes the package to a file and uci export parses that file again;
+    # section types are written unquoted, so the second parse can differ or fail.
+    return _parse_print(pkg, _parse_print(pkg, text))
+
+
+def _parse_print(pkg, text):
+    lines = [l + '\n' for l in text.split('\n')]   # fgets splits on \n only
+    lines[-1] = lines[-1][:-1]
+    if not lines[-1]:
+        lines.pop()
+    st = {'buf': [], 'pos': 0, 'filled': 0, 'line': 0}
+    sections, named = [], {}          # [type, name or None, {option: str | [items]}]
+    cur = [None]
+
+    def err(msg):
+        raise UciError('line %d: %s' % (st['line'], msg))
+
+    def ch(i):
+        b = st['buf']
+        return b[i] if i < len(b) else '\0'
+
+    def getln(ofs):                   # uci_getln: read the next line into the buffer at ofs
+        st['buf'] = st['buf'][:ofs]
+        if st['line'] < len(lines):
+            st['buf'] += list(lines[st['line']])
+            st['line'] += 1
+            st['filled'] = len(st['buf'])
+
+    def cstr(i):                      # C string starting at i
+        out = []
+        while ch(i) != '\0':
+            out.append(ch(i))
+            i += 1
+        return ''.join(out)
+
+    def skip_ws():
+        while ch(st['pos']) != '\0' and ch(st['pos']) in SPACE:
+            st['pos'] += 1
+
+    def addc(t):
+        st['buf'][t] = st['buf'][st['pos']]
+        st['pos'] += 1
+        return t + 1
+
+    def backslash():
+        st['pos'] += 1
+        p = st['pos']
+        if ch(p) in '\0\n' or (ch(p) == '\r' and ch(p + 1) == '\n' and ch(p + 2) == '\0'):
+            getln(p)
+            return False
+        return True
+
+    def quoted(q, t):
+        st['pos'] += 1
+        while True:
+            c = ch(st['pos'])
+            if c == q:
+                st['pos'] += 1
+                return t
+            if c == '\0':
+                getln(st['pos'])
+                if ch(st['pos']) == '\0':
+                    err('EOF with unterminated %s' % q)
+            elif c == '\\' and q == '"':
+                if backslash():
+                    t = addc(t)
+            else:
+                t = addc(t)
+
+    def parse_str(t):
+        nxt = True
+        while True:
+            c = ch(st['pos'])
+            if c in '\'"':
+                t = quoted(c, t)
+            elif c == '#':
+                st['buf'][st['pos']] = '\0'
+                break
+            elif c == '\0':
+                break
+            elif c == ';':
+                nxt = False
+                break
+            elif c != '\\' or backslash():
+                t = addc(t)
+            c = ch(st['pos'])
+            if c == '\0' or c in SPACE:
+                break
+        if ch(st['pos']) != '\0' and nxt:
+            st['pos'] += 1
+        if t < len(st['buf']):
+            st['buf'][t] = '\0'
+
+    def next_arg(required, name=False, package=False):
+        skip_ws()
+        val = st['pos']
+        if ch(val) == ';':
+            st['buf'][val] = '\0'
+            st['pos'] += 1
+        else:
+            parse_str(val)
+        s = cstr(val)
+        if not s:
+            if required:
+                err('insufficient arguments')
+        elif name and not _valid(s, True, package):
+            err('invalid character in name field')
+        return s
+
+    def eol():
+        skip_ws()
+        if next_arg(False):
+            err('too many arguments')
+
+    def skip_cmd(what):
+        st['pos'] += len(cstr(st['pos'])) + 1
+        if st['pos'] > st['filled']:
+            err('%s without name' % what)
+
+    def strtok():
+        i = st['pos']
+        while ch(i) in ' \t' and ch(i) != '\0':
+            i += 1
+        if ch(i) == '\0':
+            return None
+        j = i
+        while ch(j) not in ' \t\0':
+            j += 1
+        if ch(j) != '\0':
+            st['buf'][j] = '\0'
+        return ''.join(st['buf'][i:j])
+
+    def cmd_config():
+        skip_cmd('config')
+        typ = next_arg(True)
+        if not _valid(typ, False, False):
+            err('invalid character in type field')
+        name = next_arg(False, True)
+        eol()
+        if not name:
+            cur[0] = [typ, None, {}]
+            sections.append(cur[0])
+        elif name in named:
+            if named[name][0] != typ:
+                err('section of different type overwrites prior section with same name')
+            cur[0] = named[name]
+        else:
+            cur[0] = named[name] = [typ, name, {}]
+            sections.append(cur[0])
+
+    def cmd_option(is_list):
+        if cur[0] is None:
+            err('option/list command found before the first section')
+        skip_cmd('option')
+        name = next_arg(True, True)
+        value = next_arg(False)
+        eol()
+        opts = cur[0][2]
+        if is_list:
+            old = opts.get(name)
+            opts[name] = (old if isinstance(old, list) else [] if old is None else [old]) + [value]
+        elif value:                   # an empty value is ignored when parsing a file
+            opts[name] = value        # keeps the position of an existing option
+
+    while st['line'] < len(lines):
+        st['pos'] = 0
+        getln(0)
+        if ch(0) == '\0':
+            continue
+        skip_ws()
+        while True:
+            word = strtok()
+            if word is None or word[0] == '#':
+                break
+            if word in ('p', 'package'):
+                skip_cmd('package')
+                next_arg(True, True, True)
+                eol()                 # `uci import PKG` ignores the package line
+            elif word in ('c', 'config'):
+                cmd_config()
+            elif word in ('o', 'option'):
+                cmd_option(False)
+            elif word in ('l', 'list'):
+                cmd_option(True)
+            else:
+                err('invalid command')
+
+    def q(s):
+        return s.replace("'", "'\\''")
+
+    out = ['package %s\n' % q(pkg)]
+    for typ, name, opts in sections:
+        out.append('\nconfig %s%s\n' % (q(typ), " '%s'" % q(name) if name else ''))
+        for k, v in opts.items():
+            for item in (v if isinstance(v, list) else [v]):
+                out.append("\t%s %s '%s'\n" % ('list' if isinstance(v, list) else 'option', q(k), q(item)))
+    return ''.join(out)
+
+
+def canonical(pkg, text, path):
+    try:
+        return norm(uci_format(pkg, text))
+    except UciError as e:
+        sys.exit('swm-uci: %s is not valid UCI: %s' % (path, e))
+
+
+def changes(want, have):
+    """Packages whose repo text differs from the switch."""
+    return [pkg for pkg in sorted(want) if want[pkg] != have.get(pkg)]
+
+
+def ak_differs(want, have):
+    return want is not None and want != have
+
+
+def live_tree(top, switches, env):
+    """Git tree holding <switch>/ with the live files of each switch; nothing else is touched.
+    env must set GIT_INDEX_FILE to a scratch index (and may redirect GIT_OBJECT_DIRECTORY)."""
+    for sw in switches:
+        switch_dir(top, sw)
+        files = {pkg + '.uci': text for pkg, text in remote(top, sw).items()}
+        files[AK] = remote_ak(sw)
+        files[VERSION] = remote_version(sw)
+        for name, text in sorted(files.items()):
+            blob = git(top, 'hash-object', '-w', '--stdin', stdin=text, env=env)
+            git(top, 'update-index', '--add', '--cacheinfo', '100644,%s,%s/%s' % (blob, sw, name), env=env)
+    return git(top, 'write-tree', env=env)
+
+
+def snapshot(top, sw):
+    """Commit the live config of sw to REF+sw unless unchanged; return the ref."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = live_tree(top, [sw], {'GIT_INDEX_FILE': os.path.join(tmp, 'index')})
+    ref = REF + sw
+    parent = git(top, 'rev-parse', '--verify', '-q', ref + '^{commit}', check=False)
+    if parent and git(top, 'rev-parse', parent + '^{tree}') == tree:
+        print('%s: unchanged' % ref)
+        return ref
+    commit = git(top, 'commit-tree', tree, *(['-p', parent] if parent else []),
+                 '-m', 'swm-uci: live config of %s' % sw)
+    git(top, 'update-ref', '-m', 'swm-uci snapshot', ref, commit, *([parent] if parent else ['']))
+    print('%s: %s' % (ref, commit))
+    return ref
+
+
+def managed(top, sw):
+    """git pathspecs of the files swm-uci manages in <switch>/."""
+    return [':(glob)%s/*.uci' % sw, '%s/%s' % (sw, AK), '%s/%s' % (sw, VERSION)] + \
+        [':(exclude)%s/%s.uci' % (sw, pkg) for pkg in sorted(ignored(top))]
+
+
+def cmd_snapshot(top, a):
+    for sw in a.switches:
+        snapshot(top, sw)
+
+
+def cmd_pull(top, a):
+    for sw in a.switches:
+        switch_dir(top, sw)
+        dirty = git(top, 'status', '--porcelain', '--untracked-files=all', '--', *managed(top, sw))
+        if dirty and not a.force:
+            sys.exit('swm-uci: %s/ has uncommitted or untracked changes, commit or stash them, or use --force:\n%s'
+                     % (sw, dirty))
+    for sw in a.switches:
+        ref = snapshot(top, sw)
+        git(top, 'restore', '--source=' + ref, '--', *managed(top, sw))
+
+
+def cmd_diff(top, a):
+    """One git diff from the live switches to the working tree, untracked files included;
+    exit 1 if anything differs. No snapshot."""
+    # New objects go to a temporary object directory (the repo's objects are read as an alternate),
+    # and untracked files are added intent-to-add to a copy of the index, so the repo is left as it was.
+    objects = os.path.join(top, git(top, 'rev-parse', '--git-path', 'objects'))
+    index = os.path.join(top, git(top, 'rev-parse', '--git-path', 'index'))
+    paths = [p for sw in a.switches for p in managed(top, sw)]
+    with tempfile.TemporaryDirectory() as tmp:
+        objs = {'GIT_OBJECT_DIRECTORY': os.path.join(tmp, 'objects'),
+                'GIT_ALTERNATE_OBJECT_DIRECTORIES': os.path.abspath(objects)}
+        os.mkdir(objs['GIT_OBJECT_DIRECTORY'])
+        tree = live_tree(top, a.switches, dict(objs, GIT_INDEX_FILE=os.path.join(tmp, 'live-index')))
+        wt = dict(objs, GIT_INDEX_FILE=os.path.join(tmp, 'worktree-index'))
+        if os.path.exists(index):
+            shutil.copyfile(index, wt['GIT_INDEX_FILE'])
+        new = git(top, 'ls-files', '-z', '--others', '--exclude-standard', '--', *paths).split('\0')
+        if any(new):
+            git(top, 'add', '--intent-to-add', '--', *filter(None, new), env=wt)
+        r = subprocess.run(['git', 'diff', '--exit-code', tree, '--', *paths], cwd=top, env=dict(os.environ, **wt))
+    sys.exit(r.returncode)
+
+
+def cmd_fmt(top, a):
+    for sw in a.switches:
+        d = switch_dir(top, sw)
+        for pkg, text in local(top, d).items():
+            path = os.path.join(d, pkg + '.uci')
+            fixed = canonical(pkg, text, path)
+            if fixed != text:
+                write(path, fixed)
+                print('%s/%s.uci: reformatted' % (sw, pkg))
+
+
+def check_local(top, sw, d, want, want_ak):
+    """Die before touching the switch if what apply would push is unusable."""
+    files = [os.path.join(sw, pkg + '.uci') for pkg in want] + ([os.path.join(sw, AK)] if want_ak is not None else [])
+    r = subprocess.run(['git', 'check-ignore', '--', *files], cwd=top, capture_output=True)
+    if r.returncode == 0:
+        sys.exit('swm-uci: %s: files ignored by git would be pushed, move them away:\n%s' % (sw, dec(r.stdout).strip()))
+    bad = [pkg for pkg, text in want.items() if canonical(pkg, text, os.path.join(d, pkg + '.uci')) != text]
+    if bad:
+        sys.exit('swm-uci: %s: not formatted like `uci -N export`: %s; run `swm-uci fmt %s` and review'
+                 % (sw, ' '.join(p + '.uci' for p in bad), sw))
+
+
+def cmd_apply(top, a):
+    for sw in a.switches:
+        d = switch_dir(top, sw)
+        want, want_ak = local(top, d), local_ak(d)
+        check_local(top, sw, d, want, want_ak)
+        vf = os.path.join(d, VERSION)
+        if not os.path.exists(vf):
+            sys.exit('swm-uci: %s has no %s, pull first' % (sw, VERSION))
+        repo_version = read(vf)
+        have_version = remote_version(sw)
+        if repo_version != have_version:
+            sys.exit('swm-uci: %s: firmware is %r, but %s/%s says %r; pull and review before applying'
+                     % (sw, have_version.strip(), sw, VERSION, repo_version.strip()))
+        have = remote(top, sw)
+        for pkg in sorted(set(have) - set(want)):
+            print('# %s: package %s exists only on the switch (left alone)' % (sw, pkg))
+        changed = changes(want, have)
+        ak = ak_differs(want_ak, remote_ak(sw))
+        updates = changed + ([AK] if ak else [])
+        if not updates:
+            print('%s: in sync' % sw)
+            continue
+        if changed:
+            ssh(sw, 'uci import', stdin=''.join(want[p] for p in changed))
+            ssh(sw, 'reload_config')
+        if ak:
+            ssh(sw, AK_WRITE, stdin=want_ak)
+        left = changes(want, remote(top, sw)) + ([AK] if ak_differs(want_ak, remote_ak(sw)) else [])
+        if left:
+            sys.exit('swm-uci: %s: still differs after apply: %s' % (sw, ' '.join(left)))
+        print('%s: updated %s' % (sw, ' '.join(updates)))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('-C', dest='dir', default='.', help='any directory inside the config repo (default: .)')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    for name, fn in (('snapshot', cmd_snapshot), ('pull', cmd_pull), ('diff', cmd_diff), ('fmt', cmd_fmt),
+                     ('apply', cmd_apply)):
+        s = sub.add_parser(name)
+        s.add_argument('switches', nargs='+')
+        if name == 'pull':
+            s.add_argument('--force', action='store_true', help='overwrite uncommitted changes in the switch directory')
+        s.set_defaults(fn=fn)
+    a = p.parse_args()
+    a.fn(toplevel(a.dir), a)
+
+
+if __name__ == '__main__':
+    main()
